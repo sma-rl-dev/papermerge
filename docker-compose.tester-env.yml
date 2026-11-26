@@ -1,0 +1,34 @@
+services:
+  db:
+    image: postgres:16.1
+    environment:
+      POSTGRES_USER: papermerge
+      POSTGRES_PASSWORD: papermerge
+      POSTGRES_DB: papermerge
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U papermerge -d papermerge"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  app:
+    build:
+      context: .
+      dockerfile: docker/standard/Dockerfile
+    image: ${IMAGE_NAME:-tester-env-papermerge:dev}
+    ports:
+      - "${HOST_PORT:-8092}:80"
+    environment:
+      PAPERMERGE__DATABASE__URL: postgresql://papermerge:papermerge@db:5432/papermerge
+      PAPERMERGE__AUTH__USERNAME: ${ADMIN_USER:-admin}
+      PAPERMERGE__AUTH__EMAIL: ${ADMIN_EMAIL:-admin@example.com}
+      PAPERMERGE__AUTH__PASSWORD: ${ADMIN_PASSWORD:-TesterEnv123!}
+      PAPERMERGE__SECURITY__SECRET_KEY: ${SECRET_KEY:-tester-env-fixed-secret-key-12345}
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:

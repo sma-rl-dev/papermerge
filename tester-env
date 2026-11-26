@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+# tester-env CLI for papermerge prospect (editable-source Compose deploy).
+# Lives in .work/prospects/papermerge until the app is forked; on forking,
+# copy this file plus docker-compose.tester-env.yml to the fork submodule root.
+#
+# Build: upstream docker/standard/Dockerfile (node frontend + python core,
+# nginx on 80), built from this checkout. Runtime: app + postgres:16.1
+# (the DB in upstream's tested version matrix).
+#
+# NOTE: the Dockerfile's default SQLite URL (sqlite:////db/db.sqlite3) is
+# broken at tag 3.5.3: the core uses an async SQLAlchemy engine but no async
+# SQLite driver is installed, and one alembic migration fails on SQLite.
+# Postgres is therefore the deployment path; no app source is patched.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+IMAGE_NAME="${IMAGE_TAG:-tester-env-papermerge:dev}"
+RUN_ID="${RUN_ID:-}"
+RUN_SUFFIX="${RUN_ID:+-${RUN_ID}}"
+HOST_PORT="${PORT:-8092}"
+PROJECT="tester-env-papermerge${RUN_SUFFIX}"
+COMPOSE=(docker compose -p "$PROJECT" -f "$SCRIPT_DIR/docker-compose.tester-env.yml")
+
+export IMAGE_NAME HOST_PORT
+
+ADMIN_USER="${PAPERMERGE__AUTH__USERNAME:-admin}"
+ADMIN_EMAIL="${PAPERMERGE__AUTH__EMAIL:-admin@example.com}"
+ADMIN_PASSWORD="${PAPERMERGE__AUTH__PASSWORD:-TesterEnv123!}"
+SECRET_KEY="${PAPERMERGE__SECURITY__SECRET_KEY:-tester-env-fixed-secret-key-12345}"
+export ADMIN_USER ADMIN_EMAIL ADMIN_PASSWORD SECRET_KEY
+
+usage() {
+  printf 'Usage: %s [--port PORT] [--run-id ID] {deploy|verify|reset|stop|status|logs|url|help}\n' "$0"
+  printf '  deploy  Build editable-source image, start db+app, wait for login page\n'
+  printf '  verify  Assert login page + UI bundle respond over HTTP\n'
+  printf '  seed    Populate deterministic demo data (idempotent; see tester-env-seed.py)\n'
+  printf '  verify-seed  Assert seeded folders/tags/types/documents/users + counts\n'
+  printf '  reset   Compose down -v (removes containers + volumes, keeps image)\n'
+  printf '  stop    Stop containers (preserves data)\n'
+  printf '  status  Show service state + URL\n'
+  printf '  logs    Tail service logs\n'
+  printf '  url     Print the local URL\n'
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --port) HOST_PORT="$2"; export HOST_PORT; shift 2 ;;
+    --run-id) RUN_ID="$2"; RUN_SUFFIX="-$2"; PROJECT="tester-env-papermerge$RUN_SUFFIX"; COMPOSE=(docker compose -p "$PROJECT" -f "$SCRIPT_DIR/docker-compose.tester-env.yml"); shift 2 ;;
+    *) break ;;
+  esac
+done
+
+wait_ready() {
+  # / is static nginx (instant) and /api/token only proves auth_server + db.
+  # Readiness = an authenticated core call, i.e. all three processes serve.
+  local token code
+  for _ in $(seq 1 90); do
+    token="$(curl -fsS -X POST "http://localhost:${HOST_PORT}/api/token" \
+        -H 'Content-Type: application/json' \
+        --data "{\"username\":\"${ADMIN_USER}\",\"password\":\"${ADMIN_PASSWORD}\"}" 2>/dev/null \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])' 2>/dev/null)" || { sleep 5; continue; }
+    code="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${token}" \
+      "http://localhost:${HOST_PORT}/api/users/me" 2>/dev/null)" || { sleep 5; continue; }
+    if [[ "${code}" == "200" ]]; then return 0; fi
+    sleep 5
+  done
+  return 1
+}
+
+case "${1:-help}" in
+  deploy)
+    printf '==> Building editable-source image %s (docker/standard/Dockerfile)\n' "$IMAGE_NAME"
+    printf '    cold build compiles the yarn UI bundle + poetry install; later edits reuse layers\n'
+    IMAGE_NAME="$IMAGE_NAME" HOST_PORT="$HOST_PORT" "${COMPOSE[@]}" up --build -d
+    printf '==> Waiting for http://localhost:%s/ (migrate + createsuperuser on first boot)\n' "$HOST_PORT"
+    if ! wait_ready; then
+      printf '==> ERROR: app did not become ready; last logs:\n' >&2
+      "${COMPOSE[@]}" logs --tail=100 >&2 || true
+      exit 1
+    fi
+    printf '==> Ready: http://localhost:%s/ (%s / %s)\n' "$HOST_PORT" "$ADMIN_USER" "$ADMIN_PASSWORD"
+    ;;
+  verify)
+    html="$(curl -fsS "http://localhost:${HOST_PORT}/")"
+    case "$html" in
+      *id=\"root\"*)
+        printf '==> / serves the Papermerge SPA shell (%s bytes)\n' "${#html}" ;;
+      *)
+        printf '==> ERROR: / did not return the app shell (first 300 chars):\n%s\n' "${html:0:300}" >&2
+        exit 1 ;;
+    esac
+    token="$(curl -fsS -X POST "http://localhost:${HOST_PORT}/api/token" \
+      -H 'Content-Type: application/json' \
+      --data "{\"username\":\"${ADMIN_USER}\",\"password\":\"${ADMIN_PASSWORD}\"}" \
+      | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')"
+    printf '==> login as %s issued a JWT\n' "${ADMIN_USER}"
+    code="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${token}" \
+      "http://localhost:${HOST_PORT}/api/users/me")"
+    if [[ "${code}" != "200" ]]; then
+      printf '==> ERROR: authenticated GET /api/users/me returned HTTP %s\n' "${code}" >&2
+      exit 1
+    fi
+    printf '==> authenticated GET /api/users/me -> 200\n'
+    printf '==> Verify passed: http://localhost:%s/\n' "$HOST_PORT"
+    ;;
+  seed)
+    python3 "$SCRIPT_DIR/tester-env-seed.py" \
+      "http://localhost:${HOST_PORT}" "$ADMIN_USER" "$ADMIN_PASSWORD"
+    ;;
+  verify-seed)
+    python3 - "$ADMIN_USER" "$ADMIN_PASSWORD" "http://localhost:${HOST_PORT}" <<'EOF'
+import json, sys, urllib.request
+user, password, base = sys.argv[1], sys.argv[2], sys.argv[3]
+tok = json.load(urllib.request.urlopen(urllib.request.Request(
+    base + "/api/token", data=json.dumps(
+        {"username": user, "password": password}).encode(),
+    headers={"Content-Type": "application/json"})))["access_token"]
+H = {"Authorization": "Bearer " + tok}
+def get(path):
+    return json.loads(urllib.request.urlopen(
+        urllib.request.Request(base + path, headers=H)).read())
+fails = []
+def check(name, actual, expected):
+    print("%-28s actual=%s expected=%s" % (name, actual, expected))
+    if actual != expected:
+        fails.append(name)
+me = get("/api/users/me")
+top = {i["title"]: i["id"] for i in get("/api/nodes/%s" % me["home_folder_id"])["items"]}
+check("top-level folders", sorted(top), ["Contracts", "Finance", "HR Onboarding"])
+fin = {i["title"]: i["id"] for i in get("/api/nodes/%s" % top["Finance"])["items"]}
+check("Finance subfolders", sorted(fin), ["Invoices", "Receipts"])
+inv = sorted(i["title"] for i in get("/api/nodes/%s" % fin["Invoices"])["items"])
+check("Invoices documents", inv, ["City Power bill - November 2025",
+      "Northwind Telecom invoice - December 2025"])
+rec = sorted(i["title"] for i in get("/api/nodes/%s" % fin["Receipts"])["items"])
+check("Receipts documents", rec, ["Bayview receipt - standing desk"])
+con = sorted(i["title"] for i in get("/api/nodes/%s" % top["Contracts"])["items"])
+check("Contracts documents", con, ["Greenfield Accounting engagement letter 2026",
+      "Harbor Lane Insurance policy renewal 2026-2031 with extended liability coverage"])
+hr = get("/api/nodes/%s" % top["HR Onboarding"])["items"]
+check("HR Onboarding empty", hr, [])
+check("tags", sorted(t["name"] for t in get("/api/tags/")["items"]),
+      ["contracts", "invoices", "receipts", "tax-2025"])
+check("custom fields", sorted(c["name"] for c in get("/api/custom-fields/")["items"]),
+      ["Total", "Vendor"])
+check("document types", sorted(d["name"] for d in get("/api/document-types/")["items"]),
+      ["Contract", "Invoice", "Receipt"])
+users = sorted(u["username"] for u in get("/api/users/all"))
+check("users", users, ["admin", "marco"])
+# spot-check relationships on one document
+docs = {i["title"]: i for i in get("/api/nodes/%s" % fin["Invoices"])["items"]}
+d = get("/api/documents/%s" % docs["City Power bill - November 2025"]["id"])
+check("City Power tags", sorted(t["name"] for t in d["tags"]), ["invoices"])
+inv_type = [t["id"] for t in get("/api/document-types/")["items"] if t["name"] == "Invoice"][0]
+check("City Power doc type", d["document_type_id"], inv_type)
+cfv = {c["name"]: str(c["value"]) for c in get(
+    "/api/documents/%s/custom-fields" % docs["Northwind Telecom invoice - December 2025"]["id"])}
+check("Northwind custom fields", cfv, {"Total": "89.99", "Vendor": "Northwind Telecom"})
+if fails:
+    print("VERIFY-SEED FAILED: %s" % fails, file=sys.stderr)
+    sys.exit(1)
+print("verify-seed passed")
+EOF
+    ;;
+  reset)
+    "${COMPOSE[@]}" down -v
+    printf '==> Reset complete (containers + volumes removed; image kept)\n'
+    ;;
+  stop)
+    "${COMPOSE[@]}" stop
+    printf '==> Stopped (data preserved; use reset for a clean slate)\n'
+    ;;
+  status)
+    "${COMPOSE[@]}" ps
+    printf '==> URL: http://localhost:%s/\n' "$HOST_PORT"
+    ;;
+  logs)
+    "${COMPOSE[@]}" logs --tail=200 "${@:2}"
+    ;;
+  url)
+    printf 'http://localhost:%s/\n' "$HOST_PORT"
+    ;;
+  help) usage ;;
+  *) usage; exit 2 ;;
+esac
